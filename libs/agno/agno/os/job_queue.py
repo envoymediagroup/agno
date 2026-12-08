@@ -259,15 +259,15 @@ def ticket_status_to_api(ticket_status: str) -> Optional[str]:
 def ensure_duplicate_matches_component(
     existing: Dict[str, Any], component_type: str, component_id: Any, version: Optional[int] = None
 ) -> None:
-    """Refuse an Idempotency-Key duplicate that belongs to a different component.
+    """Refuse a duplicate (Idempotency-Key or caller run_id) that belongs to a different component.
 
     The dedup namespace is (idempotency_key, user_id) only, so a key reused on
     another component's submit route - or with another explicitly pinned
     VERSION of the same component - would otherwise be answered with the
     ORIGINAL run - a 202 (or live stream attach) whose ids then 404 through
     this route's poll endpoint, because the ticket poll fallback does enforce
-    component identity. Idempotency keys retry the same submission; they never
-    alias a different one.
+    component identity. Idempotency keys and run ids retry the same
+    submission; they never alias a different one.
 
     ``version`` is the caller's explicit pin, compared against the pin the
     original submission made - not the effective version the ticket executes.
@@ -288,14 +288,14 @@ def ensure_duplicate_matches_component(
     from fastapi import HTTPException
 
     log_warning(
-        f"Idempotency-Key reuse across components: key on ticket "
+        f"Idempotency-Key or run_id reuse across components: ticket "
         f"{existing.get('component_type')}/{existing.get('component_id')} (version {existing_pin}) was replayed "
         f"against {component_type}/{component_id} (version {version}); refusing with 409"
     )
     raise HTTPException(
         status_code=409,
-        detail="Idempotency-Key was already used by a different component; "
-        "reuse a key only to retry the identical submission",
+        detail="This Idempotency-Key or run_id was already used by a different component; "
+        "reuse one only to retry the identical submission",
     )
 
 
@@ -332,6 +332,79 @@ def _new_queued_run_id() -> str:
     from agno.company.execution import _queued_run_id
 
     return _queued_run_id()
+
+
+def caller_run_id(kwargs: Dict[str, Any]) -> Optional[str]:
+    """The run id a caller supplied as the ``run_id`` form field, or None.
+
+    The inline run paths execute under it, so a durable submission takes it
+    as the ticket's id and the worker executes under it too. It lands in
+    primary-key columns, so it is bounded like Idempotency-Key."""
+    value = kwargs.get("run_id")
+    if value is None or value == "":
+        return None
+    from fastapi import HTTPException
+
+    if not isinstance(value, str):
+        raise HTTPException(status_code=422, detail="run_id must be a string")
+    if len(value) > 512:
+        raise HTTPException(status_code=422, detail="run_id must be at most 512 characters")
+    return value
+
+
+async def _aenqueue_caller_run_id(queue_worker: Any, job: Dict[str, Any], component: Any) -> Dict[str, Any]:
+    """aenqueue_ticket for a ticket named by its caller's run id, answering a
+    repeated id like a repeated Idempotency-Key: the original ticket comes
+    back as the duplicate, so the route answers with the original run.
+
+    The stores reject a reused id as a programming error (server-minted ids
+    never collide), so the ticket is looked up before the insert, and again
+    when a concurrent submission of the same id wins it. Run ids share one
+    namespace across users, unlike Idempotency-Keys: a ticket another user
+    submitted is refused, never attached to. So is an id a run outside the
+    queue already holds in the component's db (an inline run, or a queued run
+    whose ticket was deleted), since executing under it would overwrite that
+    run. The lookup and the insert are not atomic."""
+    store = queue_worker.store
+    existing = await store.get_job(job["id"])
+    if existing is not None:
+        return _caller_run_id_duplicate(existing, job)
+    if await _arun_row_exists(getattr(component, "db", None), job["id"]):
+        _refuse_caller_run_id(job, "a run outside the queue already has it")
+    try:
+        return await aenqueue_ticket(queue_worker, job, component)
+    except Exception:
+        existing = None
+        with contextlib.suppress(Exception):
+            existing = await store.get_job(job["id"])
+        if existing is None:
+            raise
+        return _caller_run_id_duplicate(existing, job)
+
+
+def _caller_run_id_duplicate(existing: Dict[str, Any], job: Dict[str, Any]) -> Dict[str, Any]:
+    if existing.get("user_id") != job.get("user_id"):
+        _refuse_caller_run_id(job, "another user's ticket has it")
+    return {"accepted": False, "reason": "duplicate", "job": existing}
+
+
+def _refuse_caller_run_id(job: Dict[str, Any], reason: str) -> None:
+    from fastapi import HTTPException
+
+    log_warning(f"Refused caller-supplied run_id {job['id']} with 409: {reason}")
+    raise HTTPException(status_code=409, detail="run_id is already in use; submit with a different run_id")
+
+
+async def _arun_row_exists(db: Any, run_id: str) -> bool:
+    """Whether ``db`` holds a run row under ``run_id``. Adapters without v3
+    run storage return None from get_run, so they read as free."""
+    from agno.db.base import AsyncBaseDb, BaseDb
+
+    if isinstance(db, AsyncBaseDb):
+        return await db.get_run(run_id, deserialize=False) is not None
+    if isinstance(db, BaseDb):
+        return db.get_run(run_id, deserialize=False) is not None
+    return False
 
 
 def _stamp_job_context(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -3612,6 +3685,7 @@ async def aaccept_queued_run(
     max_attempts: Optional[int] = None,
     idempotency_key: Optional[str] = None,
     media: Optional[List[Dict[str, Any]]] = None,
+    caller_supplied_id: bool = False,
 ) -> Dict[str, Any]:
     """Accept a run on the durable queue: its ticket, then its PENDING run row, then the worker's wake.
 
@@ -3621,6 +3695,9 @@ async def aaccept_queued_run(
     in the event stream before the prepare, so a tail attached at once finds the run.
     ``max_attempts`` overrides the queue's own for this ticket. ``media`` is stored on the PENDING
     run row. The prepare failing raises as aprepare_accepted_or_abort does, with the ticket cancelled.
+    ``caller_supplied_id`` says ``run_id`` is the caller's (see caller_run_id): a repeat answers
+    as a duplicate with the original ticket, and an id held by another user's ticket or by a run
+    outside the queue raises a 409 (see _aenqueue_caller_run_id).
     """
     from agno.db.schemas.jobs import QueuedJob
 
@@ -3635,7 +3712,10 @@ async def aaccept_queued_run(
         deployment_id=queue_worker.config.deployment_id,
         idempotency_key=idempotency_key,
     ).to_dict()
-    result = await aenqueue_ticket(queue_worker, job, component)
+    if caller_supplied_id:
+        result = await _aenqueue_caller_run_id(queue_worker, job, component)
+    else:
+        result = await aenqueue_ticket(queue_worker, job, component)
     if not result["accepted"]:
         return result
     if payload.get("stream"):

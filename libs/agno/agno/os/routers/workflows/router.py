@@ -44,6 +44,7 @@ from agno.os.job_queue import (
     acontinue_via_queue,
     araise_if_ticket_owns_continue,
     aticket_poll_fallback,
+    caller_run_id,
     component_is_queueable,
     ensure_duplicate_matches_component,
     normalize_idempotency_key,
@@ -1920,7 +1921,8 @@ def get_workflow_router(
                     # 202/stream-accept must honor input_schema like the inline path (400)
                     validate_seam_input(workflow, message)
                     assert queue_worker is not None  # narrowed by stream_queueable
-                    queued_run_id = _new_queued_run_id()
+                    queued_caller_run_id = caller_run_id(kwargs)
+                    queued_run_id = queued_caller_run_id or _new_queued_run_id()
                     queued_session_id = session_id  # non-empty: defaulted at the top of the endpoint
                     queued_stream_payload["scope"] = resolve_queue_scope(
                         workflow_id,
@@ -1944,6 +1946,7 @@ def get_workflow_router(
                         user_id=user_id,
                         payload=queued_stream_payload,
                         idempotency_key=normalize_idempotency_key(request.headers.get("idempotency-key")),
+                        caller_supplied_id=queued_caller_run_id is not None,
                     )
                     if enqueue_result["reason"] == "queue_full":
                         raise HTTPException(status_code=429, detail="Job queue is full")
@@ -1956,13 +1959,13 @@ def get_workflow_router(
                             )
                         ensure_duplicate_matches_component(existing, "workflow", queued_component_id, version=version)
                         if not (existing.get("payload") or {}).get("stream"):
-                            # The key was used by a NON-stream submission: its
+                            # The original submission was NON-stream: its
                             # run never registers in the event stream, so a
                             # tail would close instantly and silently. Refuse
                             # honestly instead.
                             raise HTTPException(
                                 status_code=409,
-                                detail="Idempotency-Key was used by a non-streaming submission; "
+                                detail="The original submission was not streaming; "
                                 f"poll run {existing['id']} instead of attaching a stream",
                             )
                         # Attach to the ORIGINAL run's stream. A terminal
@@ -2022,7 +2025,8 @@ def get_workflow_router(
             if queue_worker is not None and workflow_is_queueable and payload_is_queueable(queued_payload):
                 # 202 must honor input_schema exactly like the inline path (400)
                 validate_seam_input(workflow, message)
-                queued_run_id = _new_queued_run_id()
+                queued_caller_run_id = caller_run_id(kwargs)
+                queued_run_id = queued_caller_run_id or _new_queued_run_id()
                 queued_session_id = session_id  # non-empty: defaulted at the top of the endpoint
                 queued_payload["scope"] = resolve_queue_scope(
                     workflow_id,
@@ -2051,6 +2055,7 @@ def get_workflow_router(
                     user_id=user_id,
                     payload=queued_payload,
                     idempotency_key=normalize_idempotency_key(request.headers.get("idempotency-key")),
+                    caller_supplied_id=queued_caller_run_id is not None,
                 )
                 if enqueue_result["reason"] == "queue_full":
                     raise HTTPException(status_code=429, detail="Job queue is full")
