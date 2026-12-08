@@ -1846,6 +1846,40 @@ class Function(BaseModel):
 
         pydantic_version = _get_pydantic_version()
 
+        # Don't wrap functions with framework-injected parameters, async generators included
+        # These parameters (agent, team) are
+        # injected by the framework at runtime and shouldn't be validated by Pydantic
+        sig = signature(func)
+        framework_params = {"agent", "team"}
+        if framework_params & set(sig.parameters.keys()):
+            return func
+
+        # Also skip validation when a PARAMETER's type is Agent or Team, even
+        # if the parameter name differs (e.g. my_agent: Agent) or the annotation
+        # is a union (owner: Optional[Agent]).
+        # validate_call uses get_type_hints() which fails to resolve types
+        # from Agent/Team class hierarchies (like BaseDb) in the user's module globals.
+        # The return annotation is not a parameter: validate_call is called
+        # without validate_return, so it never introspects one.
+        try:
+            hints = get_type_hints(func)
+            from agno.agent.agent import Agent
+            from agno.team.team import Team
+
+            framework_types = (Agent, Team)
+            for name, hint in hints.items():
+                if name == "return" or name not in sig.parameters:
+                    continue
+                # The same structural search the schema rule uses. Reading only
+                # a bare annotation or a direct union left `Union[str,
+                # list[Agent]]` to validate_call, which then failed to resolve
+                # Agent's own forward references and took registration of the
+                # whole tool down.
+                if annotation_reaches(hint, framework_types):
+                    return func
+        except Exception:
+            pass
+
         # Async generators need special handling: validate_call turns an `async def ... yield`
         # into a plain function that returns an async_generator, which makes
         # inspect.isasyncgenfunction return False. Downstream dispatch (models/base.py,
@@ -1879,40 +1913,6 @@ class Function(BaseModel):
         # Don't wrap callables that are already wrapped with validate_call
         elif getattr(func, "_wrapped_for_validation", False):
             return func
-
-        # Don't wrap functions with framework-injected parameters
-        # These parameters (agent, team) are
-        # injected by the framework at runtime and shouldn't be validated by Pydantic
-        sig = signature(func)
-        framework_params = {"agent", "team"}
-        if framework_params & set(sig.parameters.keys()):
-            return func
-
-        # Also skip validation when a PARAMETER's type is Agent or Team, even
-        # if the parameter name differs (e.g. my_agent: Agent) or the annotation
-        # is a union (owner: Optional[Agent]).
-        # validate_call uses get_type_hints() which fails to resolve types
-        # from Agent/Team class hierarchies (like BaseDb) in the user's module globals.
-        # The return annotation is not a parameter: validate_call is called
-        # without validate_return, so it never introspects one.
-        try:
-            hints = get_type_hints(func)
-            from agno.agent.agent import Agent
-            from agno.team.team import Team
-
-            framework_types = (Agent, Team)
-            for name, hint in hints.items():
-                if name == "return" or name not in sig.parameters:
-                    continue
-                # The same structural search the schema rule uses. Reading only
-                # a bare annotation or a direct union left `Union[str,
-                # list[Agent]]` to validate_call, which then failed to resolve
-                # Agent's own forward references and took registration of the
-                # whole tool down.
-                if annotation_reaches(hint, framework_types):
-                    return func
-        except Exception:
-            pass
 
         # Wrap the callable with validate_call
         wrapped = validate_call(func, config=dict(arbitrary_types_allowed=True))  # type: ignore
