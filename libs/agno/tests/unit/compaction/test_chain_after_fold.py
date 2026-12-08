@@ -343,6 +343,76 @@ def test_one_message_the_summarizer_cannot_read_still_leaves_the_history_as_it_i
     assert summarizer.rejected == 3 and len(summarizer.asked) == 1
 
 
+# ----------------------------------------------------------------- the part size, summarize_char_budget
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_a_fold_under_the_part_size_is_read_in_one_call(use_async):
+    """A fold three default parts long is read whole by one call once the part size holds it."""
+    summarizer = _Summarizer()
+    compaction = Compaction(
+        compact_at_tokens=None, uncompacted_runs=1, summarize_char_budget=2_000_000, model=summarizer
+    )
+    messages = _turns(13, size=80_000)
+
+    record = _run_fold(compaction, messages, use_async)
+
+    assert len(summarizer.asked) == 1 and record.summary == "SUMMARY 1"
+    assert [summarizer.asked[0].count(f"q{i} x") for i in range(13)] == [1] * 12 + [0]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_a_fold_over_the_part_size_is_read_in_parts_of_that_size_with_the_summary_carried(use_async):
+    """Every part is read, none past the part size, oldest first, each with the summary so far."""
+    summarizer = _Summarizer()
+    compaction = Compaction(compact_at_tokens=None, uncompacted_runs=1, summarize_char_budget=170_000, model=summarizer)
+    messages = _turns(13, size=80_000)
+
+    record = _run_fold(compaction, messages, use_async)
+
+    # Two 80,000-character turns fit a part, so the twelve folded turns take six calls.
+    assert len(summarizer.asked) == 6 and record.summary == "SUMMARY 6"
+    read = "".join(summarizer.asked)
+    assert [read.count(f"q{i} x") for i in range(13)] == [1] * 12 + [0]
+    assert read.index("q0 x") < read.index("q5 x") < read.index("q11 x")
+    for position, asked in enumerate(summarizer.asked[1:], start=1):
+        transcript = asked.split("Conversation since then:\n", 1)[1]
+        assert f"before this point:\nSUMMARY {position}\n" in asked
+        assert len(transcript) <= 170_000
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_a_part_of_the_set_size_the_summarizer_rejects_is_halved(use_async):
+    summarizer = _SmallWindowSummarizer(window=100_000)
+    compaction = Compaction(compact_at_tokens=None, uncompacted_runs=1, summarize_char_budget=170_000, model=summarizer)
+
+    record = _run_fold(compaction, _turns(13, size=80_000), use_async)
+
+    assert record is not None and record.messages_compacted == 24
+    assert summarizer.rejected == 6 and len(summarizer.asked) == 12
+    read = "".join(summarizer.asked)
+    assert [read.count(f"q{i} x") for i in range(13)] == [1] * 12 + [0]
+
+
+def test_one_message_larger_than_the_set_part_size_is_a_part_of_its_own_and_read_whole():
+    summarizer = _Summarizer()
+    compaction = Compaction(compact_at_tokens=None, uncompacted_runs=1, summarize_char_budget=10_000, model=summarizer)
+    messages = _turns(3)
+    messages[2] = Message(role="user", content="pasted " + "y" * 30_000)
+
+    compaction.compact(messages, session_id="s")
+
+    assert len(summarizer.asked) == 3
+    assert "q0 x" in summarizer.asked[0] and "a1" in summarizer.asked[2]
+    assert summarizer.asked[1].count("y") >= 30_000
+
+
+@pytest.mark.parametrize("budget", [0, -1])
+def test_a_part_size_that_is_not_positive_is_refused(budget):
+    with pytest.raises(ValueError, match="summarize_char_budget"):
+        Compaction(summarize_char_budget=budget)
+
+
 # ------------------------------------------------------------------ the system prompt and a fold
 
 

@@ -36,9 +36,10 @@ if TYPE_CHECKING:
 DEFAULT_TOKENIZER_MODEL_ID = "gpt-5.4"
 
 # Summarizing an enormous transcript in one call is unreliable and can itself
-# overflow, so one summarizer call reads at most this many characters - about
-# 100k tokens. A larger fold is read in parts, oldest first. A text-heavy fold at
-# the default compact_at_tokens is larger than this, so it takes more than one call.
+# overflow, so by default one summarizer call reads at most this many characters -
+# about 100k tokens. A larger fold is read in parts, oldest first. A text-heavy fold
+# at the default compact_at_tokens is larger than this, so it takes more than one
+# call. Compaction.summarize_char_budget sets it per deployment.
 DEFAULT_SUMMARIZE_CHAR_BUDGET = 400_000
 
 # Bounds on what one archive search can return. The result lands in the context window, so an
@@ -156,6 +157,12 @@ class Compaction:
     # With enforce_min_fold_ratio, the folded span must be at least this many times the kept tail.
     min_fold_ratio: float = 2.0
 
+    # The part size: characters of the folded history one summary call reads, as each message is
+    # rendered for the summarizer. A larger fold is read in parts of this size, oldest first, each
+    # summarized with the summary so far, and each part is trimmed to it. Raise it with
+    # compact_at_tokens, within the summarizer's window, to read a fold in fewer calls.
+    summarize_char_budget: int = DEFAULT_SUMMARIZE_CHAR_BUDGET
+
     stats: CompactionStats = field(default_factory=CompactionStats)
 
     def __post_init__(self) -> None:
@@ -201,6 +208,8 @@ class Compaction:
             raise ValueError(f"uncompacted_tokens must be a positive integer, got {self.uncompacted_tokens}")
         if self.compacted_token_budget is not None and self.compacted_token_budget <= 0:
             raise ValueError(f"compacted_token_budget must be a positive integer, got {self.compacted_token_budget}")
+        if self.summarize_char_budget <= 0:
+            raise ValueError(f"summarize_char_budget must be a positive integer, got {self.summarize_char_budget}")
         # The tail limit divides by 1 + min_fold_ratio, so a negative ratio would divide by zero or
         # flip the limit's sign.
         if self.min_fold_ratio < 0:
@@ -519,7 +528,7 @@ class Compaction:
         characters the summarizer never receives.
         """
         kept: List[Message] = []
-        budget = DEFAULT_SUMMARIZE_CHAR_BUDGET
+        budget = self.summarize_char_budget
         for message in reversed(messages):
             size = len(render_message(message)) + 2  # + the block separator
             if budget - size < 0 and kept:
@@ -634,13 +643,14 @@ class Compaction:
         A fold larger than the summarizer's budget used to be read from its newest end only, so
         the older part left the context without reaching any summary. Each part is summarized in
         turn with the summary so far carried into the next, so every folded message is read once.
-        A single message larger than the budget is a part of its own.
+        Each part holds at most summarize_char_budget characters, and a single message larger than
+        that is a part of its own.
         """
         parts: List[List[Message]] = []
         size = 0
         for message in messages:
             length = len(render_message(message)) + 2  # + the block separator
-            if not parts or size + length > DEFAULT_SUMMARIZE_CHAR_BUDGET:
+            if not parts or size + length > self.summarize_char_budget:
                 parts.append([])
                 size = 0
             parts[-1].append(message)
