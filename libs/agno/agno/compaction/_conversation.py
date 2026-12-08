@@ -204,7 +204,10 @@ def _estimated_context_tokens(
     if counted is not None:
         return counted
     model_id = getattr(owner.model, "id", None) or "gpt-4o"
+    compaction = compaction_of(owner)
     try:
+        if compaction is not None and compaction.estimator is not None:
+            return compaction.estimate(messages, tools)
         return count_tokens(messages, tools=tools, model_id=model_id)
     except Exception as e:  # noqa: BLE001 - token estimation must never fail a run
         log_warning(f"Could not estimate tokens for compaction: {e}")
@@ -259,17 +262,23 @@ async def _acount(owner: "CompactionOwner", messages: List[Message], tools: Opti
     return await acount_request(getattr(compaction, "token_counter", None), messages, tools)
 
 
+def _local_estimate(owner: "CompactionOwner", messages: List[Message], tools: Optional[List[Any]] = None) -> int:
+    """A local size, in the units of the owner's Compaction.estimator when it sets one."""
+    compaction = compaction_of(owner)
+    return compaction.estimate(messages, tools) if compaction is not None else estimate_tokens(messages, tools)
+
+
 def _request_tokens(owner: "CompactionOwner", messages: List[Message], tools: Optional[List[Any]]) -> int:
     """A request's size for overflow recovery, counted the way the trigger counts it, so before and
     after are comparable."""
     counted = count_request(_sync_counter(owner), messages, tools)
-    return counted if counted is not None else estimate_tokens(messages, tools)
+    return counted if counted is not None else _local_estimate(owner, messages, tools)
 
 
 async def _arequest_tokens(owner: "CompactionOwner", messages: List[Message], tools: Optional[List[Any]]) -> int:
     """``_request_tokens`` for async runs."""
     counted = await _acount(owner, messages, tools)
-    return counted if counted is not None else estimate_tokens(messages, tools)
+    return counted if counted is not None else _local_estimate(owner, messages, tools)
 
 
 def _log_compaction(record: CompactionRecord) -> None:
@@ -644,13 +653,15 @@ def _plan_overflow_fold(
             candidate = compaction
         else:
             candidate = replace(compaction, uncompacted_runs=keep, stats=compaction.stats)
-        boundary = candidate.boundary_for(messages, min_index=lead, overhead_tokens=estimate_tokens(messages[:lead]))
+        boundary = candidate.boundary_for(
+            messages, min_index=lead, overhead_tokens=compaction.estimate(messages[:lead])
+        )
         if boundary is None or boundary <= lead:
             continue
         folder, chosen_keep = candidate, keep
         # Stop as soon as the fold is large enough to be worth a summarizer call, rather than
         # shrinking the tail further than the rejection requires.
-        if estimate_tokens(messages[lead:boundary]) >= estimate_tokens(messages[boundary:]):
+        if compaction.estimate(messages[lead:boundary]) >= compaction.estimate(messages[boundary:]):
             break
     if folder is not None and chosen_keep != compaction.uncompacted_runs:
         log_info(
@@ -718,7 +729,7 @@ def _overflow_fold_kwargs(
         tokens_before=before,
         # The leading system messages are part of the list being folded; counting them keeps the
         # cut the same as the one the overflow planner chose.
-        overhead_tokens=estimate_tokens(messages[: leading_system_count(messages)]),
+        overhead_tokens=_local_estimate(owner, messages[: leading_system_count(messages)]),
     )
 
 
@@ -831,7 +842,7 @@ def apply_compaction(
     # pair-safe boundary or the size floor, so announcing on it alone reports
     # compactions that then never happen.
     # The system prompt and tools share the threshold with whatever the fold keeps.
-    overhead = estimate_tokens(prefix, tools) if (prefix or tools) else 0
+    overhead = compaction.estimate(prefix, tools) if (prefix or tools) else 0
     if compaction.plan(history, record, overhead) is None:
         return in_context
 
@@ -906,7 +917,7 @@ async def aapply_compaction(
     # pair-safe boundary or the size floor, so announcing on it alone reports
     # compactions that then never happen.
     # The system prompt and tools share the threshold with whatever the fold keeps.
-    overhead = estimate_tokens(prefix, tools) if (prefix or tools) else 0
+    overhead = compaction.estimate(prefix, tools) if (prefix or tools) else 0
     if compaction.plan(history, record, overhead) is None:
         return in_context
 
