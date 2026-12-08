@@ -1867,9 +1867,16 @@ class QueueWorker:
             # would close cleanly and the client would never see the retry's
             # output. Leave the stream open; the retry attempt continues it
             # (dead-producer TTL detection bounds the wait if no retry comes).
+            # A cancelled attempt (drain, timeout, lost lease) is judged on the
+            # whole budget: the outer handler decides whether a retry follows,
+            # and closes the stream view when none does. Judged on the failure
+            # budget, a shutdown's run would lose its stream under
+            # retry_interrupted_only before it re-runs.
+            interrupted = isinstance(sys.exc_info()[1], asyncio.CancelledError)
+            budget = job.get("max_attempts", 1) if interrupted else self._failure_attempts(job)
             will_retry = (
                 status == RunStatus.error
-                and job.get("attempt", 1) < self._failure_attempts(job)
+                and job.get("attempt", 1) < budget
                 and not self._run_is_not_retryable(final_output)
             )
             if not will_retry and not handed_back:
@@ -2204,14 +2211,17 @@ class QueueWorker:
         await self._terminate_stream_view(job, "error")
         return True
 
-    @staticmethod
-    def _failure_attempts(job: Dict[str, Any]) -> int:
+    def _failure_attempts(self, job: Dict[str, Any]) -> int:
         """How many executions a ticket allows a run that fails by itself: an error, an exception, a timeout.
 
         A ticket may allow more executions than that for a run whose worker was lost, and then names
         this lower number in its payload as max_failed_attempts. Without it one budget covers both.
+        Under QueueConfig.retry_interrupted_only it is one, whatever the ticket says: the rest of the
+        budget is for interrupted runs alone.
         """
         allowed = job.get("max_attempts", 1)
+        if self.config.retry_interrupted_only:
+            return min(1, allowed)
         own = (job.get("payload") or {}).get("max_failed_attempts")
         return min(own, allowed) if isinstance(own, int) and not isinstance(own, bool) and own >= 1 else allowed
 
